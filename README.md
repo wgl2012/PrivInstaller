@@ -95,8 +95,11 @@ Single `.apk` files only. Split/`.apks`/`.xapk` bundles are not supported.
 ```sh
 git clone <repo>
 cd PrivInstaller
-./scripts/build.sh
+bash scripts/build.sh
 ```
+
+Use `bash scripts/build.sh` rather than `./scripts/build.sh`: the executable bit is not
+guaranteed through the GitHub web upload path, and `bash` works either way.
 
 Outputs land in `dist/`. The script downloads the API 27 platform and build-tools 30.0.3
 into `~/.privinstaller-sdk` on first run, and generates a self-signed key at
