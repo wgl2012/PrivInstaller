@@ -11,7 +11,7 @@
 
 ## 为什么做这个
 
-有些厂商 ROM 会阉割 `pm` 命令：替换 `/system/bin/pm` 脚本、封掉 `app_process` 的调用，
+有些厂商 ROM 会阑割 `pm` 命令：替换 `/system/bin/pm` 脚本、封掉 `app_process` 的调用，
 或者不给 `shell`/`magisk` 域访问 `PackageInstallerService` 的 SELinux 权限。如果你一直
 靠电脑上的 `adb install` 装应用，勉强能用，但设备自身就装不了任何东西——连更新自己的
 工具都做不到。
@@ -91,8 +91,11 @@ su -c 'ls -lZ /system/etc/permissions/privapp-permissions-privinstaller.xml'
 ```sh
 git clone <repo>
 cd PrivInstaller
-./scripts/build.sh
+bash scripts/build.sh
 ```
+
+用 `bash scripts/build.sh` 而不是 `./scripts/build.sh`：仓库里脚本的可执行位不一定保留，
+用 `bash` 调用永远有效。
 
 产物输出到 `dist/`。首次运行会把 API 27 平台和 build-tools 30.0.3 下载到
 `~/.privinstaller-sdk`，并在 `keystore/privinstaller.p12`（口令 `android`）生成一把自签名密钥。
