@@ -28,7 +28,24 @@ jobs:
           path: ~/.privinstaller-sdk
           key: privinstaller-sdk-api27-bt30
 
+      # The release keystore lives in the repository secret KEYSTORE_B64 as a
+      # base64-encoded PKCS12 file. Without it, build.sh would silently generate
+      # an ephemeral key and every run would produce a differently-signed APK.
+      - name: Restore signing keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "::error::Repository secret KEYSTORE_B64 is not set. Add it in Settings -> Secrets and variables -> Actions. See CONTRIBUTING.md."
+            exit 1
+          fi
+          mkdir -p keystore
+          printf '%s' "$KEYSTORE_B64" | base64 -d > keystore/privinstaller.p12
+
       - name: Build APK and Magisk module
+        env:
+          KS_PASS: ${{ secrets.KS_PASS }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
         run: |
           chmod +x scripts/build.sh
           ./scripts/build.sh
