@@ -33,6 +33,23 @@ rejects the install inside `PackageManagerService`, and the report is more usefu
 - New permissions need a justification in the PR: this app holds a privileged
   installation capability, and every extra line of attack surface is a real cost.
 
+## Release signing (maintainers)
+
+Every published APK must carry the same signature, or installed copies cannot be upgraded
+in place. The release keystore is kept out of git and stored as the repository secret
+`KEYSTORE_B64` (base64 of the PKCS12 file `keystore/privinstaller.p12`).
+
+To set it up on a fork:
+
+```sh
+base64 -w0 keystore/privinstaller.p12        # copy the output
+```
+
+Then add a repository secret named `KEYSTORE_B64` under
+Settings → Secrets and variables → Actions. Optional secrets: `KS_PASS` (default
+`android`), `KEY_ALIAS` (default `privinstaller`). The workflow fails on purpose when
+`KEYSTORE_B64` is missing, rather than silently signing with a throwaway key.
+
 ## Ideas worth having
 
 - Extract the hard-coded Chinese UI strings into `res/values` / `res/values-zh` so the

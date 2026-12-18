@@ -104,6 +104,9 @@ bash scripts/build.sh
 可用环境变量覆盖：`SDK_DIR`、`KEYSTORE`、`KS_PASS`、`KEY_ALIAS`、`DIST`。
 `module/module.prop` 是 `version` / `versionCode` 的唯一来源。
 
+GitHub Actions 上的发布构建使用仓库里固定的签名密钥（`KEYSTORE_B64` 这个 Secret），
+所以 CI 产物和你本地编译的产物是同一张证书——说明见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
 本项目不用 Gradle，构建是一条约 120 行的 shell 脚本，驱动
 `aapt2 → javac → d8 → zipalign → apksigner`，最后打包模块目录。
 

@@ -108,6 +108,10 @@ into `~/.privinstaller-sdk` on first run, and generates a self-signed key at
 Override with `SDK_DIR`, `KEYSTORE`, `KS_PASS`, `KEY_ALIAS`, `DIST`.
 `module/module.prop` is the single source of truth for `version` / `versionCode`.
 
+Release builds on GitHub Actions are signed with the fixed repository keystore
+(the `KEYSTORE_B64` secret), so CI and local builds share one certificate — see
+[CONTRIBUTING.md](CONTRIBUTING.md#release-signing-maintainers).
+
 This project does not use Gradle; the build is a ~120-line shell script that drives
 `aapt2 → javac → d8 → zipalign → apksigner` and then zips the module tree.
 
