@@ -1,0 +1,24 @@
+#!/sbin/sh
+# Magisk 模块安装脚本（适配 Magisk v20.4+，测试版本 v25.2 / 25200）
+umask 022
+
+ui_print() { echo "$1"; }
+
+OUTFD=$2
+ZIPFILE=$3
+mount /data 2>/dev/null
+
+if [ -f /data/adb/magisk/util_functions.sh ]; then
+  . /data/adb/magisk/util_functions.sh
+elif [ -f /sbin/.magisk/util_functions.sh ]; then
+  . /sbin/.magisk/util_functions.sh
+else
+  ui_print "! 未找到 Magisk util_functions.sh，需要 Magisk v20.4+"
+  exit 1
+fi
+
+[ -z "$MAGISK_VER_CODE" ] && MAGISK_VER_CODE=$(magisk -V 2>/dev/null)
+[ "${MAGISK_VER_CODE:-0}" -lt 20400 ] && { ui_print "! 需要 Magisk v20.4+（当前 ${MAGISK_VER_CODE:-未知}）"; exit 1; }
+
+install_module
+exit 0

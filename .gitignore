@@ -1,0 +1,20 @@
+# Build outputs
+.build/
+dist/
+*.apk
+*.zip
+*.idsig
+*.jar.dex
+
+# Local signing material — never commit this
+keystore/
+*.p12
+*.jks
+*.keystore
+
+# IDE / OS noise
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
