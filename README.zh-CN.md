@@ -11,7 +11,7 @@
 
 ## 为什么做这个
 
-有些厂商 ROM 会阑割 `pm` 命令：替换 `/system/bin/pm` 脚本、封掉 `app_process` 的调用，
+有些厂商 ROM 会阉割 `pm` 命令：替换 `/system/bin/pm` 脚本、封掉 `app_process` 的调用，
 或者不给 `shell`/`magisk` 域访问 `PackageInstallerService` 的 SELinux 权限。如果你一直
 靠电脑上的 `adb install` 装应用，勉强能用，但设备自身就装不了任何东西——连更新自己的
 工具都做不到。
