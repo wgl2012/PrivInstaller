@@ -2,113 +2,149 @@ package com.privinstaller.app;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.app.PendingIntent;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.ContentResolver;
+import android.content.Context;
+import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
+import android.database.Cursor;
+import android.graphics.Color;
+import android.graphics.drawable.Drawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
-import android.os.Environment;
 import android.os.ParcelFileDescriptor;
+import android.provider.MediaStore;
 import android.text.TextUtils;
-import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
-import android.widget.AdapterView;
-import android.widget.ArrayAdapter;
-import android.widget.Button;
-import android.widget.ListView;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
-import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.ref.WeakReference;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.Date;
+import java.util.Enumeration;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 
+/**
+ * 特权安装器主界面（Miuix 风格）。
+ *
+ * 流程：选择 APK（扫描 / 文件选择器 / 打开方式 / 分享）→ 解析并展示图标、应用名、包名、版本、
+ * 目标系统、最低系统、硬件架构 → 用户点「安装」或「取消」→ 点「安装」才提交特权
+ * PackageInstaller 会话。界面不常驻日志，只在出错时弹窗展示错误日志（可一键复制）。
+ * 复制到缓存目录的临时 APK 在安装完成 / 失败 / 取消后一律删除，不碰用户原文件。
+ */
 public class MainActivity extends Activity {
 
     private static final int REQ_PICK_APK = 1001;
     private static final int REQ_STORAGE = 1002;
     private static final String PERM_INSTALL = "android.permission.INSTALL_PACKAGES";
     private static final String PERM_STORAGE = Manifest.permission.READ_EXTERNAL_STORAGE;
+    private static final String MIME_APK = "application/vnd.android.package-archive";
 
     static WeakReference<MainActivity> sAlive;
 
-    private TextView mTvPrivilege;
-    private TextView mTvInfo;
-    private TextView mTvLog;
-    private Button mBtnScan;
-    private Button mBtnPick;
-    private ListView mList;
+    // ---- 视图 ----
+    private ScrollView mScroll;
+    private TextView mBanner;
+    private TextView mBtnScan;
+    private TextView mBtnPick;
+    private LinearLayout mDetailCard;
+    private ImageView mIcon;
+    private TextView mAppName;
+    private TextView mAppMeta;
+    private TextView mValPkg;
+    private TextView mValTarget;
+    private TextView mValMin;
+    private TextView mValAbi;
+    private TextView mValInstalled;
+    private LinearLayout mInstalledRow;
+    private TextView mStatus;
+    private TextView mBtnCancel;
+    private TextView mBtnInstall;
+    private LinearLayout mListCard;
+    private LinearLayout mListContainer;
+    private TextView mListTitle;
 
-    private final SimpleDateFormat mTimeFmt = new SimpleDateFormat("HH:mm:ss", Locale.US);
-    private final List<File> mApks = new ArrayList<>();
-    private ArrayAdapter<String> mAdapter;
+    // ---- 状态 ----
     private Uri mPendingUri;
+    private File mCurrentApk;
+    private ApkInfo mCurrentInfo;
+    private boolean mInstalling = false;
+    private boolean mLoading = false;
+    private boolean mInstallDone = false;
+    private int mLoadSeq = 0;
+    private Drawable mDefaultIcon;
+
+    /** 仅记录当前这次读取/安装的步骤；正常不展示，只在出错时拼进错误日志。 */
+    private final List<String> mTrace = new ArrayList<>();
+
+    /** 应用自己复制到 cacheDir 的临时 APK（安装结束 / 失败 / 取消后必须删除，用户原文件不动）。 */
+    private File mTempFile;
+    private static File sTempFile;
+
+    // =====================================================================
+    // 生命周期
+    // =====================================================================
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        setContentView(R.layout.activity_main);
-
-        mTvPrivilege = findViewById(R.id.tv_privilege);
-        mTvInfo = findViewById(R.id.tv_info);
-        mTvLog = findViewById(R.id.tv_log);
-        mBtnScan = findViewById(R.id.btn_scan);
-        mBtnPick = findViewById(R.id.btn_pick);
-        mList = findViewById(R.id.list_apk);
-
-        mAdapter = new ArrayAdapter<String>(this,
-                android.R.layout.simple_list_item_1, new ArrayList<String>()) {
-            @Override
-            public View getView(int position, View convertView, ViewGroup parent) {
-                View v = super.getView(position, convertView, parent);
-                if (v instanceof TextView) {
-                    ((TextView) v).setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-                    ((TextView) v).setSingleLine(true);
-                    ((TextView) v).setEllipsize(TextUtils.TruncateAt.MIDDLE);
-                }
-                return v;
+        try {
+            getWindow().setStatusBarColor(Ui.BG);
+            getWindow().setNavigationBarColor(Ui.BG);
+            getWindow().getDecorView().setSystemUiVisibility(
+                    View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+        } catch (Throwable ignored) {
+        }
+        try {
+            mDefaultIcon = getPackageManager().getDefaultActivityIcon();
+        } catch (Throwable ignored) {
+        }
+        if (mDefaultIcon == null) {
+            try {
+                mDefaultIcon = getResources().getDrawable(R.drawable.ic_launcher);
+            } catch (Throwable ignored) {
             }
-        };
-        mList.setAdapter(mAdapter);
-        mList.setOnItemClickListener(new AdapterView.OnItemClickListener() {
-            @Override
-            public void onItemClick(AdapterView<?> parent, View view, int position, long id) {
-                if (position >= 0 && position < mApks.size()) {
-                    installFile(mApks.get(position));
-                }
-            }
-        });
-
-        mBtnScan.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                ensureStorageThenScan();
-            }
-        });
-        mBtnPick.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                pickApk();
-            }
-        });
-
-        sAlive = new WeakReference<>(this);
+        }
+        cleanupStaleTemps();
+        setContentView(buildUi());
+        refreshPrivilege();
+        updateButtons();
+        sAlive = new WeakReference<MainActivity>(this);
         handleIntent(getIntent());
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        refreshPrivilege();
+        updateButtons();
     }
 
     @Override
@@ -119,276 +155,217 @@ public class MainActivity extends Activity {
     }
 
     @Override
-    protected void onResume() {
-        super.onResume();
-        refreshPrivilege();
-    }
-
-    @Override
-    protected void onDestroy() {
-        if (sAlive != null && sAlive.get() == this) {
-            sAlive = null;
-        }
-        super.onDestroy();
-    }
-
-    // ---------------- 特权与权限 ----------------
-
-    private boolean isPrivileged() {
-        return checkSelfPermission(PERM_INSTALL) == PackageManager.PERMISSION_GRANTED;
-    }
-
-    private boolean hasStorage() {
-        return checkSelfPermission(PERM_STORAGE) == PackageManager.PERMISSION_GRANTED;
-    }
-
-    private void refreshPrivilege() {
-        if (isPrivileged()) {
-            mTvPrivilege.setText("特权状态：已生效（INSTALL_PACKAGES 已授予）");
-            mTvPrivilege.setTextColor(0xFF2E7D32);
-            mBtnScan.setEnabled(true);
-            mBtnPick.setEnabled(true);
-        } else {
-            mTvPrivilege.setText("特权状态：未生效 —— 请刷入模块并重启");
-            mTvPrivilege.setTextColor(0xFFC62828);
-            mBtnScan.setEnabled(false);
-            mBtnPick.setEnabled(false);
-        }
-    }
-
-    private void ensureStorageThenScan() {
-        if (hasStorage()) {
-            startScan();
-        } else {
-            requestPermissions(new String[]{PERM_STORAGE}, REQ_STORAGE);
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_PICK_APK && resultCode == RESULT_OK && data != null && data.getData() != null) {
+            loadFromUri(data.getData());
         }
     }
 
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode == REQ_STORAGE) {
-            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-                log("已获得存储读取权限");
-                if (mPendingUri != null) {
-                    Uri u = mPendingUri;
-                    mPendingUri = null;
-                    log("继续安装之前选择的文件…");
-                    installFromUri(u);
-                } else {
-                    startScan();
-                }
-            } else {
-                log("未授予存储权限，只扫描应用私有目录（其余位置不可读）");
+        if (requestCode != REQ_STORAGE) return;
+        boolean granted = grantResults != null && grantResults.length > 0
+                && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+        if (granted) {
+            if (mPendingUri != null) {
+                Uri u = mPendingUri;
                 mPendingUri = null;
+                loadFromUri(u);
+            } else {
                 startScan();
             }
-        }
-    }
-
-    // ---------------- 扫描本机 APK ----------------
-
-    private File externalDropDir() {
-        File d = getExternalFilesDir(null);
-        if (d == null) {
-            d = new File(Environment.getExternalStorageDirectory(), "PrivInstaller");
-        }
-        if (!d.exists()) {
-            //noinspection ResultOfMethodCallIgnored
-            d.mkdirs();
-        }
-        return d;
-    }
-
-    private void startScan() {
-        log("开始扫描本机 APK…");
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                final List<File> found = scanApks();
-                runOnUiThread(new Runnable() {
-                    @Override
-                    public void run() {
-                        mApks.clear();
-                        mApks.addAll(found);
-                        mAdapter.clear();
-                        for (File f : found) {
-                            mAdapter.add(f.getName() + "  (" + formatSize(f.length()) + ")");
-                        }
-                        mAdapter.notifyDataSetChanged();
-                        if (found.isEmpty()) {
-                            log("未找到 APK。请放到 /sdcard/Download/ 或 "
-                                    + externalDropDir().getAbsolutePath() + " 后重试");
-                        } else {
-                            log("找到 " + found.size() + " 个 APK，点击列表项安装");
-                        }
-                    }
-                });
-            }
-        }).start();
-    }
-
-    private List<File> scanApks() {
-        List<File> out = new ArrayList<>();
-        LinkedHashSet<File> roots = new LinkedHashSet<>();
-        File ext = Environment.getExternalStorageDirectory();
-        roots.add(new File(ext, "Download"));
-        roots.add(new File(ext, "Downloads"));
-        roots.add(new File(ext, "apk"));
-        roots.add(new File(ext, "APK"));
-        roots.add(externalDropDir());
-        roots.add(getFilesDir());
-        roots.add(ext);
-
-        long deadline = System.currentTimeMillis() + 8000;
-        for (File r : roots) {
-            if (out.size() >= 60 || System.currentTimeMillis() > deadline) break;
-            walk(r, 0, 3, out, deadline);
-        }
-        return out;
-    }
-
-    private void walk(File dir, int depth, int maxDepth, List<File> out, long deadline) {
-        if (dir == null || out.size() >= 60 || System.currentTimeMillis() > deadline) return;
-        File[] list;
-        try {
-            list = dir.listFiles();
-        } catch (Throwable e) {
             return;
         }
-        if (list == null) return;
-        for (File f : list) {
-            if (out.size() >= 60 || System.currentTimeMillis() > deadline) return;
-            String name = f.getName();
-            if (name.startsWith(".")) continue;
-            if (f.isDirectory()) {
-                if (depth == 0 && ("Android".equals(name) || "LOST.DIR".equals(name))) continue;
-                if (depth < maxDepth) walk(f, depth + 1, maxDepth, out, deadline);
-            } else if (name.toLowerCase(Locale.ROOT).endsWith(".apk")) {
-                boolean dup = false;
-                for (File e : out) {
-                    if (e.getAbsolutePath().equals(f.getAbsolutePath())) {
-                        dup = true;
-                        break;
-                    }
-                }
-                if (!dup) out.add(f);
-            }
-        }
-    }
-
-    // ---------------- 选择文件（系统选择器 + 第三方文件管理器） ----------------
-
-    /** 列出本机所有能“选文件”的入口，同一应用只保留最适合的那个 */
-    private List<Intent> enumeratePickers() {
-        PackageManager pm = getPackageManager();
-        List<Intent> out = new ArrayList<>();
-        java.util.LinkedHashSet<String> seenPkg = new java.util.LinkedHashSet<>();
-
-        List<Intent> probes = new ArrayList<>();
-        probes.add(new Intent(Intent.ACTION_OPEN_DOCUMENT)
-                .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"));
-        probes.add(new Intent(Intent.ACTION_OPEN_DOCUMENT)
-                .addCategory(Intent.CATEGORY_OPENABLE)
-                .setType("application/vnd.android.package-archive"));
-        probes.add(new Intent(Intent.ACTION_GET_CONTENT)
-                .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"));
-        probes.add(new Intent(Intent.ACTION_GET_CONTENT)
-                .setType("application/vnd.android.package-archive"));
-        probes.add(new Intent(Intent.ACTION_PICK)
-                .setType("application/vnd.android.package-archive"));
-
-        for (Intent probe : probes) {
-            List<android.content.pm.ResolveInfo> list;
-            try {
-                list = pm.queryIntentActivities(probe, 0);
-            } catch (Throwable e) {
-                continue;
-            }
-            for (android.content.pm.ResolveInfo ri : list) {
-                if (ri.activityInfo == null) continue;
-                String pkg = ri.activityInfo.packageName;
-                if (seenPkg.contains(pkg)) continue;
-                seenPkg.add(pkg);
-                Intent i = new Intent(probe);
-                i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                i.setClassName(pkg, ri.activityInfo.name);
-                out.add(i);
-            }
-        }
-        return out;
-    }
-
-    private void pickApk() {
-        final List<Intent> pickers = enumeratePickers();
-        if (pickers.isEmpty()) {
-            log("本机没有可用的文件选择器，请用“扫描APK”安装");
+        if (mPendingUri != null) {
+            mPendingUri = null;
+            showError("无法读取文件", "缺少存储权限", "没有读取存储的权限，无法读取该文件。\n可以改为把 APK 放进应用投放目录：\n"
+                    + externalDropDir().getAbsolutePath());
             return;
         }
-        if (pickers.size() == 1) {
-            startPicker(pickers.get(0));
-            return;
-        }
-        final String[] labels = new String[pickers.size()];
-        for (int i = 0; i < pickers.size(); i++) {
-            Intent it = pickers.get(i);
-            String label = null;
-            try {
-                label = String.valueOf(getPackageManager()
-                        .getApplicationLabel(getPackageManager()
-                                .getApplicationInfo(it.getComponent().getPackageName(), 0)));
-            } catch (Throwable ignored) {
-            }
-            if (TextUtils.isEmpty(label) || "null".equals(label)) {
-                label = it.getComponent().getPackageName();
-            }
-            labels[i] = label;
-        }
-        new android.app.AlertDialog.Builder(this)
-                .setTitle("选择文件管理器")
-                .setItems(labels, new android.content.DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(android.content.DialogInterface dialog, int which) {
-                        startPicker(pickers.get(which));
-                    }
-                })
-                .setNegativeButton("取消", null)
-                .show();
-    }
-
-    private void startPicker(Intent intent) {
-        log("打开选择器 " + intent.getComponent().flattenToShortString()
-                + " action=" + intent.getAction());
-        try {
-            startActivityForResult(intent, REQ_PICK_APK);
-        } catch (Throwable e) {
-            log("选择器启动失败 " + describe(e));
-            // 再退一步：用系统通用选择框把所有能处理它的应用列出来
-            try {
-                Intent chooser = Intent.createChooser(
-                        new Intent(Intent.ACTION_GET_CONTENT)
-                                .addCategory(Intent.CATEGORY_OPENABLE)
-                                .setType("*/*"), "选择 APK");
-                startActivityForResult(chooser, REQ_PICK_APK);
-            } catch (Throwable e2) {
-                log("均无法启动选择器 " + describe(e2));
-            }
-        }
+        toast("未授予存储权限，只扫描应用私有目录");
+        startScan();
     }
 
     @Override
-    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
-        super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == REQ_PICK_APK) {
-            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
-                installFromUri(data.getData());
-            } else if (resultCode == RESULT_CANCELED) {
-                log("已取消选择");
-            } else {
-                log("选择器返回异常 resultCode=" + resultCode);
-            }
+    protected void onDestroy() {
+        super.onDestroy();
+        if (sAlive != null && sAlive.get() == this) sAlive = null;
+        if (isFinishing()) {
+            mLoadSeq++;
+            if (!mInstalling) cleanupTemp();
         }
     }
+
+    // =====================================================================
+    // 界面构建（纯代码，Miuix 风格）
+    // =====================================================================
+
+    private static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
+    private static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
+
+    private View buildUi() {
+        mScroll = new ScrollView(this);
+        mScroll.setBackgroundColor(Ui.BG);
+        mScroll.setFillViewport(true);
+
+        LinearLayout root = Ui.linear(this, LinearLayout.VERTICAL);
+        int padH = Ui.dp(this, 14);
+        root.setPadding(padH, Ui.dp(this, 14), padH, Ui.dp(this, 22));
+        mScroll.addView(root, new ScrollView.LayoutParams(MATCH, WRAP));
+
+        // ---- 头部：标题 + 版本胶囊 ----
+        LinearLayout head = Ui.linear(this, LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = Ui.tv(this, "特权安装器", 22, Ui.TEXT, true);
+        head.addView(title, Ui.lp(0, WRAP, 1f));
+        TextView ver = Ui.tvMedium(this, "v" + appVersion(), 10.5f, Ui.TEXT2);
+        ver.setPadding(Ui.dp(this, 9), Ui.dp(this, 3), Ui.dp(this, 9), Ui.dp(this, 3));
+        ver.setBackground(Ui.solid(Ui.CHIP_BG, 100, this));
+        head.addView(ver);
+        root.addView(head);
+
+        TextView sub = Ui.tv(this, "选中 APK 后先看信息，确认无误再点安装", 12, Ui.TEXT2, false);
+        root.addView(sub, Ui.lpM(this, MATCH, WRAP, 0, 5, 0, 0));
+
+        // ---- 特权状态条 ----
+        mBanner = Ui.tvMedium(this, "", 11.5f, Ui.GREEN);
+        mBanner.setPadding(Ui.dp(this, 12), Ui.dp(this, 8), Ui.dp(this, 12), Ui.dp(this, 9));
+        mBanner.setLineSpacing(Ui.dp(this, 2), 1f);
+        root.addView(mBanner, Ui.lpM(this, MATCH, WRAP, 0, 11, 0, 0));
+
+        // ---- 操作按钮 ----
+        LinearLayout actions = Ui.linear(this, LinearLayout.HORIZONTAL);
+        mBtnScan = Ui.pillButton(this, "扫描本机 APK", Ui.PRIMARY, Color.WHITE, Ui.RIPPLE_LIGHT,
+                new Runnable() {
+                    @Override
+                    public void run() {
+                        onScanClicked();
+                    }
+                });
+        mBtnPick = Ui.pillButton(this, "选择文件", Ui.BLUE_SOFT, Ui.PRIMARY, Ui.RIPPLE,
+                new Runnable() {
+                    @Override
+                    public void run() {
+                        onPickClicked();
+                    }
+                });
+        LinearLayout.LayoutParams scanLp = Ui.lp(0, WRAP, 1f);
+        scanLp.rightMargin = Ui.dp(this, 8);
+        actions.addView(mBtnScan, scanLp);
+        actions.addView(mBtnPick, Ui.lp(0, WRAP, 1f));
+        root.addView(actions, Ui.lpM(this, MATCH, WRAP, 0, 10, 0, 0));
+
+        // ---- APK 详情卡（选中后才显示）----
+        mDetailCard = Ui.card(this);
+        mDetailCard.setVisibility(View.GONE);
+
+        LinearLayout top = Ui.linear(this, LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        mIcon = new ImageView(this);
+        mIcon.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        int iconSize = Ui.dp(this, 52);
+        top.addView(mIcon, Ui.lp(iconSize, iconSize));
+
+        LinearLayout nameCol = Ui.linear(this, LinearLayout.VERTICAL);
+        mAppName = Ui.tv(this, "", 16, Ui.TEXT, true);
+        mAppName.setMaxLines(2);
+        mAppName.setEllipsize(TextUtils.TruncateAt.END);
+        mAppMeta = Ui.tv(this, "", 11.5f, Ui.TEXT2, false);
+        mAppMeta.setLineSpacing(Ui.dp(this, 2), 1f);
+        nameCol.addView(mAppName);
+        nameCol.addView(mAppMeta, Ui.lpM(this, MATCH, WRAP, 0, 4, 0, 0));
+        LinearLayout.LayoutParams nameLp = Ui.lp(0, WRAP, 1f);
+        nameLp.leftMargin = Ui.dp(this, 12);
+        top.addView(nameCol, nameLp);
+        mDetailCard.addView(top);
+
+        mDetailCard.addView(Ui.divider(this));
+
+        mValPkg = addInfoRow(mDetailCard, "包名");
+        mValTarget = addInfoRow(mDetailCard, "目标系统");
+        mValMin = addInfoRow(mDetailCard, "最低系统");
+        mValAbi = addInfoRow(mDetailCard, "硬件架构");
+        mValInstalled = addInfoRow(mDetailCard, "当前已装");
+        mInstalledRow = (LinearLayout) mValInstalled.getParent();
+        mInstalledRow.setVisibility(View.GONE);
+
+        mStatus = Ui.tvMedium(this, "", 12, Ui.PRIMARY);
+        mStatus.setGravity(Gravity.CENTER);
+        mStatus.setPadding(Ui.dp(this, 10), Ui.dp(this, 8), Ui.dp(this, 10), Ui.dp(this, 9));
+        mStatus.setVisibility(View.GONE);
+        mDetailCard.addView(mStatus, Ui.lpM(this, MATCH, WRAP, 0, 12, 0, 0));
+
+        LinearLayout dbtns = Ui.linear(this, LinearLayout.HORIZONTAL);
+        mBtnCancel = Ui.pillButton(this, "取消", Ui.CHIP_BG, 0xFF3A3F4B, 0x33000000,
+                new Runnable() {
+                    @Override
+                    public void run() {
+                        onCancelClicked();
+                    }
+                });
+        mBtnInstall = Ui.pillButton(this, "安装", Ui.PRIMARY, Color.WHITE, Ui.RIPPLE_LIGHT,
+                new Runnable() {
+                    @Override
+                    public void run() {
+                        onInstallClicked();
+                    }
+                });
+        LinearLayout.LayoutParams cancelLp = Ui.lp(0, WRAP, 1f);
+        cancelLp.rightMargin = Ui.dp(this, 8);
+        dbtns.addView(mBtnCancel, cancelLp);
+        dbtns.addView(mBtnInstall, Ui.lp(0, WRAP, 1.4f));
+        mDetailCard.addView(dbtns, Ui.lpM(this, MATCH, WRAP, 0, 12, 0, 0));
+
+        root.addView(mDetailCard, Ui.lpM(this, MATCH, WRAP, 0, 12, 0, 0));
+
+        // ---- 本机 APK 列表卡 ----
+        mListCard = Ui.card(this);
+        mListCard.setVisibility(View.GONE);
+        LinearLayout lhead = Ui.linear(this, LinearLayout.HORIZONTAL);
+        lhead.setGravity(Gravity.CENTER_VERTICAL);
+        mListTitle = Ui.tv(this, "本机 APK", 14.5f, Ui.TEXT, true);
+        lhead.addView(mListTitle, Ui.lp(0, WRAP, 1f));
+        mListCard.addView(lhead);
+        mListContainer = Ui.linear(this, LinearLayout.VERTICAL);
+        mListCard.addView(mListContainer, Ui.lpM(this, MATCH, WRAP, 0, 4, 0, 0));
+        root.addView(mListCard, Ui.lpM(this, MATCH, WRAP, 0, 12, 0, 0));
+
+        // ---- 底部说明 ----
+        TextView foot = Ui.tv(this,
+                "经「打开方式」或「分享」发来的 APK 同样先展示信息，确认后才会安装。临时副本会在安装结束、失败或取消后自动删除。",
+                10.5f, Ui.TEXT2, false);
+        foot.setLineSpacing(Ui.dp(this, 2), 1f);
+        root.addView(foot, Ui.lpM(this, MATCH, WRAP, 2, 14, 2, 0));
+
+        return mScroll;
+    }
+
+    private TextView addInfoRow(LinearLayout parent, String label) {
+        LinearLayout row = Ui.linear(this, LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.TOP);
+        TextView l = Ui.tv(this, label, 12, Ui.TEXT2, false);
+        row.addView(l, Ui.lp(Ui.dp(this, 64), WRAP));
+        TextView v = Ui.tvMedium(this, "—", 12.5f, Ui.TEXT);
+        v.setGravity(Gravity.END);
+        row.addView(v, Ui.lp(0, WRAP, 1f));
+        parent.addView(row, Ui.lpM(this, MATCH, WRAP, 0, 9, 0, 0));
+        return v;
+    }
+
+    private String appVersion() {
+        try {
+            PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            if (pi != null && !TextUtils.isEmpty(pi.versionName)) return pi.versionName;
+        } catch (Throwable ignored) {
+        }
+        return "";
+    }
+
+    // =====================================================================
+    // 入口 Intent（打开方式 / 分享）
+    // =====================================================================
 
     private void handleIntent(Intent intent) {
         if (intent == null) return;
@@ -397,116 +374,138 @@ public class MainActivity extends Activity {
         if (Intent.ACTION_VIEW.equals(action)) {
             uri = intent.getData();
         } else if (Intent.ACTION_SEND.equals(action)) {
-            uri = intent.getParcelableExtra(Intent.EXTRA_STREAM);
+            try {
+                uri = intent.getParcelableExtra(Intent.EXTRA_STREAM);
+            } catch (Throwable ignored) {
+            }
         }
-        if (uri != null) {
-            final Uri target = uri;
-            mBtnScan.post(new Runnable() {
-                @Override
-                public void run() {
-                    installFromUri(target);
-                }
-            });
-        }
+        if (uri == null) return;
+        loadFromUri(uri);
     }
 
-    // ---------------- 安装流程 ----------------
-
-    private void installFromUri(Uri uri) {
-        if (!isPrivileged()) {
-            refreshPrivilege();
-            log("拒绝安装：" + PERM_INSTALL + " 未授予");
+    /** 读取 Uri 指向的 APK：解析出本地文件（必要时复制到 cacheDir 临时文件）后展示详情，不自动安装。 */
+    private void loadFromUri(final Uri uri) {
+        if (uri == null) return;
+        if (mInstalling) {
+            toast("正在安装中，请稍候…");
             return;
         }
-        String scheme = uri.getScheme() == null ? "" : uri.getScheme();
-        String authority = uri.getAuthority() == null ? "" : uri.getAuthority();
-        log("收到文件 " + scheme + "://" + authority + " " + uri.getLastPathSegment());
-
+        resetSelection();
+        final String scheme = uri.getScheme() == null ? "" : uri.getScheme();
         if ("file".equals(scheme) && uri.getPath() != null) {
             File f = new File(uri.getPath());
             if (f.isFile() && f.canRead()) {
-                log("按本地路径读取 " + f.getAbsolutePath());
-                installFile(f);
+                selectFile(f);
                 return;
             }
-            log("本地路径不可读（可能缺存储权限） " + f.getAbsolutePath());
             if (!hasStorage()) {
                 mPendingUri = uri;
                 requestPermissions(new String[]{PERM_STORAGE}, REQ_STORAGE);
-                return; // 授权后自动继续
-            }
-        }
-
-        persistPermission(uri);
-
-        File tmp = tryCopy(uri, "openInputStream", 1);
-        if (tmp == null) tmp = tryCopy(uri, "openFileDescriptor", 2);
-        if (tmp == null) {
-            File real = resolveRealPath(uri);
-            if (real != null && real.isFile() && real.canRead()) {
-                log("还原真实路径成功 " + real.getAbsolutePath());
-                installFile(real);
                 return;
             }
-        }
-        if (tmp == null && !hasStorage()) {
-            mPendingUri = uri;
-            log("读取失败且无存储权限，申请权限后重试");
-            requestPermissions(new String[]{PERM_STORAGE}, REQ_STORAGE);
+            showError("无法读取文件", "无法读取所选文件", "文件不存在或不可读：\n" + f.getAbsolutePath());
             return;
         }
-        if (tmp == null) {
-            log("读取文件失败。请把 APK 放到 " + externalDropDir().getAbsolutePath()
-                    + " 或 /sdcard/Download/ 后用“扫描”安装");
-            return;
-        }
-        doInstall(tmp, tmp.getName());
-    }
 
-    private void persistPermission(Uri uri) {
-        if (Build.VERSION.SDK_INT >= 19) {
-            try {
-                getContentResolver().takePersistableUriPermission(
-                        uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            } catch (Throwable ignored) {
-                // 来自 SEND/VIEW 的 uri 不支持持久授权，忽略
+        final int seq = mLoadSeq;
+        mLoading = true;
+        updateButtons();
+        toast("正在读取 APK…");
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                persistPermission(uri);
+                final Pick pick = resolveUriToLocal(uri);
+                final File file = pick == null ? null : pick.file;
+                final boolean temp = pick != null && pick.temp;
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        mLoading = false;
+                        if (seq != mLoadSeq) {
+                            if (temp) deleteQuietly(file);
+                            updateButtons();
+                            return;
+                        }
+                        if (file == null) {
+                            updateButtons();
+                            if (!hasStorage()) {
+                                mPendingUri = uri;
+                                requestPermissions(new String[]{PERM_STORAGE}, REQ_STORAGE);
+                            } else {
+                                trace("读取 " + uri + " 失败（已尝试 openInputStream / openFileDescriptor / 真实路径）");
+                                showError("无法读取文件", "读取所选文件失败",
+                                        "没有文件读取权限，或文件选择器返回了失效地址。\n\n建议：\n· 把 APK 放到 /sdcard/Download 后用「扫描本机 APK」\n· 或放到 "
+                                                + externalDropDir().getAbsolutePath());
+                            }
+                            return;
+                        }
+                        if (temp) adoptTemp(file);
+                        selectFile(file);
+                    }
+                });
             }
+        }, "prepare").start();
+    }
+
+    private static final class Pick {
+        final File file;
+        final boolean temp;
+
+        Pick(File file, boolean temp) {
+            this.file = file;
+            this.temp = temp;
         }
     }
 
-    private File tryCopy(Uri uri, String how, int idx) {
-        File tmp = new File(getCacheDir(), "inst_" + idx + ".apk");
+    /** 把 content:// 等 Uri 解析成本地可读 APK；需要复制时写入 cacheDir 的临时文件。 */
+    private Pick resolveUriToLocal(Uri uri) {
+        ContentResolver cr = getContentResolver();
+
+        // 1) openInputStream
         InputStream in = null;
         try {
-            if (idx == 2) {
-                ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(uri, "r");
-                if (pfd == null) {
-                    log("策略" + idx + "(" + how + ") 返回空 fd");
-                    return null;
-                }
-                in = new FileInputStream(pfd.getFileDescriptor());
-            } else {
-                in = getContentResolver().openInputStream(uri);
-            }
-            if (in == null) {
-                log("策略" + idx + "(" + how + ") 返回空流");
-                return null;
-            }
-            long size = copy(in, tmp);
-            log("策略" + idx + "(" + how + ") 成功 复制 " + formatSize(size));
-            return tmp;
-        } catch (Throwable e) {
-            log("策略" + idx + "(" + how + ") 失败 " + describe(e));
-            return null;
-        } finally {
-            closeQuietly(in);
+            in = cr.openInputStream(uri);
+        } catch (Throwable ignored) {
         }
+        if (in != null) {
+            File tmp = copyStreamToTemp(in);
+            if (tmp != null) return new Pick(tmp, true);
+        }
+
+        // 2) openFileDescriptor
+        ParcelFileDescriptor pfd = null;
+        try {
+            pfd = cr.openFileDescriptor(uri, "r");
+            if (pfd != null) {
+                FileInputStream fis = new FileInputStream(pfd.getFileDescriptor());
+                File tmp = copyStreamToTemp(fis);
+                if (tmp != null) return new Pick(tmp, true);
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (pfd != null) {
+                try {
+                    pfd.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+
+        // 3) 反查真实文件路径（直接使用原文件，不产生临时副本）
+        File real = resolveRealPath(uri);
+        if (real != null && real.isFile() && real.canRead()) return new Pick(real, false);
+
+        return null;
     }
 
-    private long copy(InputStream in, File dst) throws IOException {
-        FileOutputStream out = new FileOutputStream(dst);
+    private File copyStreamToTemp(InputStream in) {
+        File tmp = null;
+        OutputStream out = null;
         try {
-            byte[] buf = new byte[65536];
+            tmp = File.createTempFile("inst_", ".apk", getCacheDir());
+            out = new FileOutputStream(tmp);
+            byte[] buf = new byte[64 * 1024];
             int n;
             long total = 0;
             while ((n = in.read(buf)) > 0) {
@@ -514,142 +513,624 @@ public class MainActivity extends Activity {
                 total += n;
             }
             out.flush();
-            out.getFD().sync();
-            return total;
+            out.close();
+            out = null;
+            if (total <= 0) {
+                deleteQuietly(tmp);
+                return null;
+            }
+            return tmp;
+        } catch (Throwable e) {
+            if (out != null) {
+                try {
+                    out.close();
+                } catch (Throwable ignored) {
+                }
+            }
+            deleteQuietly(tmp);
+            return null;
         } finally {
-            closeQuietly(out);
+            try {
+                in.close();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private void persistPermission(Uri uri) {
+        try {
+            getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        } catch (Throwable ignored) {
         }
     }
 
     private File resolveRealPath(Uri uri) {
-        File byMedia = resolveMediaStore(uri);
-        if (byMedia != null) return byMedia;
         try {
-            String p = uri.getPath();
-            if (p == null) return null;
-            int i = p.indexOf("/document/");
-            if (i >= 0) {
-                String doc = Uri.decode(p.substring(i + "/document/".length()));
-                if (doc.startsWith("primary:")) {
-                    return new File(Environment.getExternalStorageDirectory(),
-                            doc.substring("primary:".length()));
+            // MediaStore DATA
+            Cursor c = null;
+            try {
+                c = getContentResolver().query(uri, new String[]{MediaStore.MediaColumns.DATA}, null, null, null);
+                if (c != null && c.moveToFirst()) {
+                    int idx = c.getColumnIndex(MediaStore.MediaColumns.DATA);
+                    if (idx >= 0) {
+                        String p = c.getString(idx);
+                        if (!TextUtils.isEmpty(p)) {
+                            File f = new File(p);
+                            if (f.isFile() && f.canRead()) return f;
+                        }
+                    }
                 }
-                // 形如 1A2B-3C4D:Download/x.apk（SD 卡）
-                int c = doc.indexOf(':');
-                if (c > 0) {
-                    String vol = doc.substring(0, c);
-                    File sd = new File("/storage/" + vol, doc.substring(c + 1));
-                    if (sd.exists()) return sd;
+            } catch (Throwable ignored) {
+            } finally {
+                if (c != null) {
+                    try {
+                        c.close();
+                    } catch (Throwable ignored) {
+                    }
                 }
             }
-            // 第三方文件管理器常把真实路径塞在 query 里
-            String qp = uri.getQueryParameter("path");
-            if (qp == null) qp = uri.getQueryParameter("file");
-            if (qp != null && qp.startsWith("/")) return new File(qp);
-            if (p.startsWith("/")) return new File(p);
-        } catch (Throwable ignored) {
-        }
-        return null;
-    }
 
-    /** content://media/... → MediaStore 里的真实路径（需要存储权限） */
-    private File resolveMediaStore(Uri uri) {
-        if (!"media".equals(uri.getAuthority())) return null;
-        android.database.Cursor c = null;
-        try {
-            c = getContentResolver().query(uri,
-                    new String[]{android.provider.MediaStore.MediaColumns.DATA},
-                    null, null, null);
-            if (c != null && c.moveToFirst()) {
-                String path = c.getString(0);
-                if (!TextUtils.isEmpty(path)) {
-                    File f = new File(path);
+            // document/primary:xxx 与 raw:/storage/...
+            String ssp = uri.getSchemeSpecificPart();
+            if (ssp != null) {
+                String s = Uri.decode(ssp);
+                int idx = s.indexOf("primary:");
+                if (idx >= 0) {
+                    String rest = s.substring(idx + "primary:".length());
+                    int q = rest.indexOf('?');
+                    if (q >= 0) rest = rest.substring(0, q);
+                    if (rest.startsWith("/")) rest = rest.substring(1);
+                    File f = new File("/storage/emulated/0/" + rest);
                     if (f.isFile() && f.canRead()) return f;
                 }
-            }
-        } catch (Throwable ignored) {
-        } finally {
-            if (c != null) {
-                try {
-                    c.close();
-                } catch (Throwable ignored) {
+                int raw = s.indexOf("raw:");
+                if (raw >= 0) {
+                    String rest = s.substring(raw + "raw:".length());
+                    int q = rest.indexOf('?');
+                    if (q >= 0) rest = rest.substring(0, q);
+                    if (rest.startsWith("/")) {
+                        File f = new File(rest);
+                        if (f.isFile() && f.canRead()) return f;
+                    }
                 }
             }
+
+            // query 参数 path / file
+            String pathParam = uri.getQueryParameter("path");
+            if (!TextUtils.isEmpty(pathParam)) {
+                File f = new File(pathParam);
+                if (f.isFile() && f.canRead()) return f;
+            }
+            String fileParam = uri.getQueryParameter("file");
+            if (!TextUtils.isEmpty(fileParam)) {
+                File f = new File(fileParam);
+                if (f.isFile() && f.canRead()) return f;
+            }
+        } catch (Throwable ignored) {
         }
         return null;
     }
 
-    private void installFile(final File apk) {
-        if (!isPrivileged()) {
-            refreshPrivilege();
-            log("拒绝安装：" + PERM_INSTALL + " 未授予");
-            return;
-        }
-        if (apk == null || !apk.isFile()) {
-            log("文件不存在 " + apk);
-            return;
-        }
-        if (!apk.getName().toLowerCase(Locale.ROOT).endsWith(".apk")) {
-            log("不是 .apk 文件 " + apk.getName());
-            return;
-        }
-        doInstall(apk, apk.getName());
+    // =====================================================================
+    // 解析 APK 并展示详情（只展示，不自动安装）
+    // =====================================================================
+
+    private void selectFile(final File apk) {
+        final boolean isTemp = mTempFile != null && mTempFile.equals(apk);
+        final int seq = mLoadSeq;
+        mLoading = true;
+        updateButtons();
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final ApkInfo info = ApkInfo.parse(MainActivity.this, apk);
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (seq != mLoadSeq) {
+                            if (isTemp) cleanupTemp();
+                            updateButtons();
+                            return;
+                        }
+                        mLoading = false;
+                        updateButtons();
+                        if (info == null) {
+                            if (isTemp) cleanupTemp();
+                            showError("无法解析 APK", "这不是一个有效的 APK",
+                                    "文件：" + apk.getName() + "（" + Ui.fmtSize(apk.length()) + "）\n\n可能已损坏、未下载完整，或只是改了后缀名。");
+                            return;
+                        }
+                        showDetail(apk, info);
+                    }
+                });
+            }
+        }, "parse").start();
     }
 
-    private void doInstall(final File apk, String displayName) {
-        PackageManager pm = getPackageManager();
-        PackageInfo archive = null;
-        try {
-            archive = pm.getPackageArchiveInfo(apk.getAbsolutePath(), 0);
-        } catch (Throwable e) {
-            log("解析 APK 异常 " + describe(e));
+    private void showDetail(File apk, ApkInfo info) {
+        mCurrentApk = apk;
+        mCurrentInfo = info;
+        mInstallDone = false;
+        mBtnCancel.setText("取消");
+        mStatus.setVisibility(View.GONE);
+
+        mIcon.setImageDrawable(info.icon != null ? info.icon : mDefaultIcon);
+        mAppName.setText(info.label);
+        mAppMeta.setText("v" + info.versionName + "（" + info.versionCode + "） · " + Ui.fmtSize(info.size));
+
+        mValPkg.setText(info.packageName == null ? "—" : info.packageName);
+        mValPkg.setTextColor(Ui.TEXT);
+
+        // 目标系统
+        if (info.targetSdk <= 0) {
+            mValTarget.setText("未声明");
+            mValTarget.setTextColor(Ui.TEXT);
+        } else {
+            mValTarget.setText(androidSystem(info.targetSdk));
+            mValTarget.setTextColor(Ui.TEXT);
         }
-        if (archive == null || TextUtils.isEmpty(archive.packageName)) {
-            log("解析失败：不是有效 APK（" + displayName + "）");
+
+        // 最低系统（高于本机标红）
+        if (info.minSdk <= 0) {
+            mValMin.setText("未声明");
+            mValMin.setTextColor(Ui.TEXT);
+        } else if (info.minSdk > Build.VERSION.SDK_INT) {
+            mValMin.setText(androidSystem(info.minSdk) + " · 高于本机");
+            mValMin.setTextColor(Ui.RED);
+        } else {
+            mValMin.setText(androidSystem(info.minSdk));
+            mValMin.setTextColor(Ui.TEXT);
+        }
+
+        // 硬件架构
+        fillAbi(info);
+
+        // 已装版本
+        if (info.hasInstalled) {
+            String t = "v" + info.installedVersionName + "（" + info.installedVersionCode + "）";
+            if (info.versionCode < info.installedVersionCode) t += " · 降级";
+            else if (info.versionCode == info.installedVersionCode) t += " · 同版本";
+            else t += " · 将覆盖";
+            mValInstalled.setText(t);
+            mInstalledRow.setVisibility(View.VISIBLE);
+        } else {
+            mInstalledRow.setVisibility(View.GONE);
+        }
+
+        mDetailCard.setVisibility(View.VISIBLE);
+        updateButtons();
+        mScroll.post(new Runnable() {
+            @Override
+            public void run() {
+                mScroll.fullScroll(View.FOCUS_UP);
+            }
+        });
+    }
+
+    private void fillAbi(ApkInfo info) {
+        if (info.abis == null || info.abis.isEmpty()) {
+            mValAbi.setText("无原生库 · 全架构通用");
+            mValAbi.setTextColor(Ui.TEXT);
             return;
         }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < info.abis.size(); i++) {
+            if (i > 0) sb.append(" · ");
+            sb.append(info.abis.get(i));
+        }
+        boolean compat = isAbiCompatible(info.abis);
+        if (!compat) sb.append(" · 本机不支持");
+        mValAbi.setText(sb.toString());
+        mValAbi.setTextColor(compat ? Ui.TEXT : Ui.RED);
+    }
 
-        String pkg = archive.packageName;
-        String label = pkg;
+    private boolean isAbiCompatible(List<String> abis) {
+        String[] supported = null;
         try {
-            ApplicationInfo ai = archive.applicationInfo;
-            if (ai != null) {
-                ai.sourceDir = apk.getAbsolutePath();
-                ai.publicSourceDir = apk.getAbsolutePath();
-                CharSequence l = ai.loadLabel(pm);
-                if (!TextUtils.isEmpty(l)) label = l.toString();
-            }
+            supported = Build.SUPPORTED_ABIS;
         } catch (Throwable ignored) {
         }
-
-        String versionDesc = "v" + (archive.versionName == null ? "?" : archive.versionName)
-                + " (" + archive.versionCode + ")";
-        String existing = "";
-        try {
-            PackageInfo cur = pm.getPackageInfo(pkg, 0);
-            existing = "  已装 v" + cur.versionName + " (" + cur.versionCode + ")，将覆盖";
-        } catch (PackageManager.NameNotFoundException ignored) {
+        if (supported == null) return true;
+        for (String s : supported) {
+            if (s == null) continue;
+            if (abis.contains(s)) return true;
+            if ("armeabi-v7a".equals(s) && abis.contains("armeabi")) return true;
         }
+        return false;
+    }
 
-        mTvInfo.setText("目标 " + label + "\n包名 " + pkg + "\n版本 " + versionDesc + existing);
-        log("准备安装 " + label + " " + pkg + " " + versionDesc);
+    private static String androidSystem(int api) {
+        return "Android " + apiVersionName(api) + " · API " + api;
+    }
 
-        PackageInstaller installer = pm.getPackageInstaller();
-        PackageInstaller.Session session = null;
-        int sessionId = -1;
+    private static String apiVersionName(int api) {
+        switch (api) {
+            case 1: return "1.0";
+            case 2: return "1.1";
+            case 3: return "1.5";
+            case 4: return "1.6";
+            case 5: return "2.0";
+            case 6: return "2.0.1";
+            case 7: return "2.1";
+            case 8: return "2.2";
+            case 9: return "2.3";
+            case 10: return "2.3.3";
+            case 11: return "3.0";
+            case 12: return "3.1";
+            case 13: return "3.2";
+            case 14: return "4.0";
+            case 15: return "4.0.3";
+            case 16: return "4.1";
+            case 17: return "4.2";
+            case 18: return "4.3";
+            case 19: return "4.4";
+            case 20: return "4.4W";
+            case 21: return "5.0";
+            case 22: return "5.1";
+            case 23: return "6.0";
+            case 24: return "7.0";
+            case 25: return "7.1";
+            case 26: return "8.0";
+            case 27: return "8.1";
+            case 28: return "9";
+            case 29: return "10";
+            case 30: return "11";
+            case 31: return "12";
+            case 32: return "12L";
+            case 33: return "13";
+            case 34: return "14";
+            case 35: return "15";
+            case 36: return "16";
+            default: return String.valueOf(api);
+        }
+    }
+
+    private void resetSelection() {
+        mLoadSeq++;
+        cleanupTemp();
+        mCurrentApk = null;
+        mCurrentInfo = null;
+        mInstallDone = false;
+        mTrace.clear();
+        if (mDetailCard != null) mDetailCard.setVisibility(View.GONE);
+        if (mStatus != null) mStatus.setVisibility(View.GONE);
+        if (mInstalledRow != null) mInstalledRow.setVisibility(View.GONE);
+        if (mBtnCancel != null) mBtnCancel.setText("取消");
+    }
+
+    private void onCancelClicked() {
+        if (mInstalling) return;
+        resetSelection();
+        updateButtons();
+        toast("已取消");
+    }
+
+    // =====================================================================
+    // 扫描本机 APK
+    // =====================================================================
+
+    private void onScanClicked() {
+        if (mLoading || mInstalling) return;
+        if (hasStorage()) startScan();
+        else requestPermissions(new String[]{PERM_STORAGE}, REQ_STORAGE);
+    }
+
+    private void startScan() {
+        if (mLoading || mInstalling) return;
+        mLoading = true;
+        updateButtons();
+        toast("正在扫描…");
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final List<File> found = scanApks();
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        mLoading = false;
+                        updateButtons();
+                        renderList(found);
+                    }
+                });
+            }
+        }, "scan").start();
+    }
+
+    private List<File> scanApks() {
+        List<File> out = new ArrayList<File>();
+        LinkedHashSet<String> seen = new LinkedHashSet<String>();
+        List<File> roots = new ArrayList<File>();
+        roots.add(new File("/sdcard/Download"));
+        roots.add(new File("/sdcard/Download/s"));
+        roots.add(new File("/sdcard/apk"));
+        roots.add(new File("/sdcard/APK"));
         try {
-            PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(
-                    PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+            File ext = getExternalFilesDir(null);
+            if (ext != null) roots.add(ext);
+        } catch (Throwable ignored) {
+        }
+        roots.add(getFilesDir());
+        roots.add(new File("/sdcard"));
+        long deadline = System.currentTimeMillis() + 8000L;
+        for (File r : roots) {
+            if (r == null || !r.isDirectory()) continue;
+            walk(r, 0, 3, 60, deadline, out, seen);
+            if (out.size() >= 60 || System.currentTimeMillis() > deadline) break;
+        }
+        Collections.sort(out, new Comparator<File>() {
+            @Override
+            public int compare(File a, File b) {
+                long d = b.lastModified() - a.lastModified();
+                if (d > 0) return 1;
+                if (d < 0) return -1;
+                return a.getName().compareToIgnoreCase(b.getName());
+            }
+        });
+        return out;
+    }
+
+    private void walk(File dir, int depth, int maxDepth, int maxCount, long deadline,
+                      List<File> out, LinkedHashSet<String> seen) {
+        if (depth > maxDepth || out.size() >= maxCount || System.currentTimeMillis() > deadline) return;
+        File[] list = null;
+        try {
+            list = dir.listFiles();
+        } catch (Throwable ignored) {
+        }
+        if (list == null) return;
+        for (File f : list) {
+            if (out.size() >= maxCount || System.currentTimeMillis() > deadline) return;
+            String n = f.getName();
+            if (n.startsWith(".")) continue;
+            if (f.isDirectory()) {
+                if (depth == 0 && ("Android".equals(n) || "LOST.DIR".equals(n))) continue;
+                walk(f, depth + 1, maxDepth, maxCount, deadline, out, seen);
+            } else if (n.toLowerCase(Locale.ROOT).endsWith(".apk") && f.length() > 0) {
+                String p = f.getAbsolutePath();
+                if (seen.add(p)) out.add(f);
+            }
+        }
+    }
+
+    private File externalDropDir() {
+        try {
+            File ext = getExternalFilesDir(null);
+            if (ext != null) return ext;
+        } catch (Throwable ignored) {
+        }
+        return getFilesDir();
+    }
+
+    private void renderList(List<File> found) {
+        mListContainer.removeAllViews();
+        if (found == null || found.isEmpty()) {
+            mListTitle.setText("本机 APK");
+            TextView empty = Ui.tv(this,
+                    "未找到 APK。\n把文件放到 /sdcard/Download，或放到投放目录：\n" + externalDropDir().getAbsolutePath() + "\n然后重新扫描或重启应用。",
+                    12, Ui.TEXT2, false);
+            empty.setLineSpacing(Ui.dp(this, 3), 1f);
+            empty.setPadding(Ui.dp(this, 2), Ui.dp(this, 10), Ui.dp(this, 2), Ui.dp(this, 6));
+            mListContainer.addView(empty);
+        } else {
+            mListTitle.setText("本机 APK · " + found.size());
+            for (int i = 0; i < found.size(); i++) {
+                mListContainer.addView(buildListItem(found.get(i)));
+            }
+        }
+        mListCard.setVisibility(View.VISIBLE);
+    }
+
+    private View buildListItem(final File f) {
+        LinearLayout item = Ui.linear(this, LinearLayout.HORIZONTAL);
+        item.setGravity(Gravity.CENTER_VERTICAL);
+        item.setBackground(Ui.rippleMask(this, 12));
+        int padH = Ui.dp(this, 6);
+        int padV = Ui.dp(this, 8);
+        item.setPadding(padH, padV, padH, padV);
+        item.setClickable(true);
+        item.setFocusable(true);
+        item.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                onApkItemClicked(f);
+            }
+        });
+
+        TextView badge = Ui.tvMedium(this, "APK", 9, Color.WHITE);
+        badge.setGravity(Gravity.CENTER);
+        badge.setBackground(Ui.solid(Ui.PRIMARY, 9, this));
+        int bsz = Ui.dp(this, 36);
+        item.addView(badge, Ui.lp(bsz, bsz));
+
+        LinearLayout col = Ui.linear(this, LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams clp = Ui.lp(0, WRAP, 1f);
+        clp.leftMargin = Ui.dp(this, 10);
+        clp.rightMargin = Ui.dp(this, 4);
+
+        TextView name = Ui.tvMedium(this, f.getName(), 13, Ui.TEXT);
+        name.setSingleLine(true);
+        name.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        TextView sub = Ui.tv(this, Ui.fmtSize(f.length()) + " · " + shortDir(f), 10.5f, Ui.TEXT2, false);
+        sub.setSingleLine(true);
+        sub.setEllipsize(TextUtils.TruncateAt.START);
+        col.addView(name);
+        col.addView(sub, Ui.lpM(this, MATCH, WRAP, 0, 2, 0, 0));
+        item.addView(col, clp);
+
+        TextView arrow = Ui.tv(this, "›", 18, Ui.TEXT2, false);
+        item.addView(arrow);
+        return item;
+    }
+
+    private String shortDir(File f) {
+        File p = f.getParentFile();
+        if (p == null) return "/";
+        String s = p.getAbsolutePath();
+        if (s.startsWith("/storage/emulated/0")) {
+            s = "/sdcard" + s.substring("/storage/emulated/0".length());
+        }
+        return s;
+    }
+
+    private void onApkItemClicked(File f) {
+        if (mInstalling) {
+            toast("正在安装中，请稍候…");
+            return;
+        }
+        resetSelection();
+        selectFile(f);
+    }
+
+    // =====================================================================
+    // 文件选择器
+    // =====================================================================
+
+    private void onPickClicked() {
+        if (mLoading || mInstalling) return;
+        pickApk();
+    }
+
+    private Intent buildGetContent(String mime) {
+        Intent i = new Intent(Intent.ACTION_GET_CONTENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType(mime);
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        return i;
+    }
+
+    private List<Intent> enumeratePickers() {
+        List<Intent> out = new ArrayList<Intent>();
+        LinkedHashSet<String> pkgSeen = new LinkedHashSet<String>();
+        PackageManager pm = getPackageManager();
+        Intent[] probes = new Intent[]{
+                new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"),
+                new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(MIME_APK),
+                new Intent(Intent.ACTION_GET_CONTENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"),
+                new Intent(Intent.ACTION_GET_CONTENT).addCategory(Intent.CATEGORY_OPENABLE).setType(MIME_APK),
+                new Intent(Intent.ACTION_PICK).setType(MIME_APK)
+        };
+        for (Intent probe : probes) {
+            List<ResolveInfo> ris = null;
+            try {
+                ris = pm.queryIntentActivities(probe, 0);
+            } catch (Throwable ignored) {
+            }
+            if (ris == null) continue;
+            for (ResolveInfo ri : ris) {
+                if (ri == null || ri.activityInfo == null) continue;
+                String pkg = ri.activityInfo.packageName;
+                if (pkg == null || !pkgSeen.add(pkg)) continue;
+                Intent launch = new Intent(probe);
+                launch.setClassName(ri.activityInfo.packageName, ri.activityInfo.name);
+                launch.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                out.add(launch);
+            }
+        }
+        return out;
+    }
+
+    private void pickApk() {
+        final List<Intent> pickers = enumeratePickers();
+        if (pickers.isEmpty()) {
+            startPicker(Intent.createChooser(buildGetContent("*/*"), "选择 APK"));
+            return;
+        }
+        if (pickers.size() == 1) {
+            startPicker(pickers.get(0));
+            return;
+        }
+        final String[] labels = new String[pickers.size()];
+        PackageManager pm = getPackageManager();
+        for (int i = 0; i < pickers.size(); i++) {
+            Intent it = pickers.get(i);
+            String label = null;
+            try {
+                ResolveInfo ri = pm.resolveActivity(it, 0);
+                if (ri != null && ri.loadLabel(pm) != null) label = ri.loadLabel(pm).toString();
+            } catch (Throwable ignored) {
+            }
+            if (TextUtils.isEmpty(label) && it.getComponent() != null) {
+                label = it.getComponent().getPackageName();
+            }
+            labels[i] = TextUtils.isEmpty(label) ? "文件管理器" : label;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("选择文件管理器")
+                .setItems(labels, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        startPicker(pickers.get(which));
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void startPicker(Intent intent) {
+        try {
+            startActivityForResult(intent, REQ_PICK_APK);
+        } catch (Throwable e) {
+            try {
+                startActivityForResult(Intent.createChooser(buildGetContent("*/*"), "选择 APK"), REQ_PICK_APK);
+            } catch (Throwable e2) {
+                showError("无法打开文件选择器", "没有可用的文件选择器", describe(e2));
+            }
+        }
+    }
+
+    // =====================================================================
+    // 手动安装（用户点「安装」后执行）
+    // =====================================================================
+
+    private void onInstallClicked() {
+        if (mInstalling || mCurrentApk == null || mCurrentInfo == null) return;
+        if (mInstallDone) return;
+        if (!isPrivileged()) {
+            refreshPrivilege();
+            showError("无法安装", "特权未生效",
+                    "android.permission.INSTALL_PACKAGES 没有被授予。\n\n请确认已通过 Magisk 刷入 PrivInstaller 模块并重启设备，然后用下面的命令确认：\n"
+                            + "su -c 'dumpsys package com.privinstaller.app | grep -i INSTALL_PACKAGES'\n（应显示 granted=true）");
+            return;
+        }
+        if (!mCurrentApk.isFile()) {
+            showError("无法安装", "APK 文件已不存在", "安装前文件已被删除或移动：" + mCurrentApk.getAbsolutePath());
+            return;
+        }
+        final File apk = mCurrentApk;
+        final ApkInfo info = mCurrentInfo;
+        mInstalling = true;
+        mTrace.clear();
+        setStatus("正在安装…", Ui.PRIMARY, Ui.BLUE_SOFT);
+        updateButtons();
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                doInstall(apk, info);
+            }
+        }, "install").start();
+    }
+
+    private void doInstall(final File apk, final ApkInfo info) {
+        trace("安装目标 " + info.packageName + " v" + info.versionName + "（" + info.versionCode + "）");
+        trace("APK 文件 " + apk.getAbsolutePath() + " · " + Ui.fmtSize(apk.length())
+                + (apk.equals(mTempFile) ? "（临时副本）" : ""));
+        PackageInstaller installer = null;
+        PackageInstaller.Session session = null;
+        try {
+            installer = getPackageManager().getPackageInstaller();
+            PackageInstaller.SessionParams params =
+                    new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
             params.setSize(apk.length());
-            sessionId = installer.createSession(params);
+            int sessionId = installer.createSession(params);
+            trace("创建安装会话 #" + sessionId);
             session = installer.openSession(sessionId);
 
-            long total = 0;
             FileInputStream in = new FileInputStream(apk);
+            long total = 0;
             try {
                 OutputStream out = session.openWrite("base.apk", 0, apk.length());
                 try {
-                    byte[] buf = new byte[65536];
+                    byte[] buf = new byte[64 * 1024];
                     int n;
                     while ((n = in.read(buf)) > 0) {
                         out.write(buf, 0, n);
@@ -658,106 +1139,406 @@ public class MainActivity extends Activity {
                     out.flush();
                     session.fsync(out);
                 } finally {
-                    closeQuietly(out);
+                    try {
+                        out.close();
+                    } catch (Throwable ignored) {
+                    }
                 }
             } finally {
-                closeQuietly(in);
+                try {
+                    in.close();
+                } catch (Throwable ignored) {
+                }
             }
-            log("已写入会话 " + formatSize(total));
+            trace("写入会话 " + Ui.fmtSize(total));
+            if (total <= 0) throw new IllegalStateException("读取 APK 得到 0 字节");
 
             Intent resultIntent = new Intent(this, InstallResultReceiver.class)
                     .setAction(InstallResultReceiver.ACTION_INSTALL_RESULT)
                     .putExtra(InstallResultReceiver.EXTRA_SESSION, sessionId)
-                    .putExtra(InstallResultReceiver.EXTRA_LABEL, label);
-            PendingIntent pending = PendingIntent.getBroadcast(
-                    this, sessionId, resultIntent, PendingIntent.FLAG_UPDATE_CURRENT);
-
+                    .putExtra(InstallResultReceiver.EXTRA_LABEL, info.label);
+            PendingIntent pending = PendingIntent.getBroadcast(this, sessionId, resultIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
             session.commit(pending.getIntentSender());
             session = null;
-            log("会话已提交，等待系统返回结果…");
-        } catch (Throwable e) {
-            log("提交安装失败 " + describe(e));
+            trace("会话已提交，等待系统返回结果");
+        } catch (final Throwable e) {
+            trace("提交安装失败：" + describe(e));
             if (session != null) {
                 try {
                     session.abandon();
                 } catch (Throwable ignored) {
                 }
             }
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    mInstalling = false;
+                    cleanupTemp(); // 安装失败：清理临时副本
+                    setStatus("✗ 安装失败", Ui.RED, Ui.RED_SOFT);
+                    updateButtons();
+                    showError("安装异常", "提交安装失败",
+                            "异常：" + describe(e) + "\n\n" + buildErrorTail(-1, null));
+                }
+            });
         }
     }
 
+    /** 由 InstallResultReceiver 回调（主线程）。 */
     static void deliverResult(int status, String message, String label) {
         MainActivity act = sAlive == null ? null : sAlive.get();
-        if (act != null) {
+        if (act != null && !act.isFinishing() && !act.isDestroyed()) {
             act.onInstallResult(status, message, label);
+        } else {
+            cleanupTempStatic();
         }
     }
 
     private void onInstallResult(int status, String message, String label) {
-        String statusText;
-        switch (status) {
-            case PackageInstaller.STATUS_SUCCESS:
-                statusText = "安装成功";
-                break;
-            case PackageInstaller.STATUS_FAILURE_BLOCKED:
-                statusText = "安装被阻止（BLOCKED）";
-                break;
-            case PackageInstaller.STATUS_FAILURE_ABORTED:
-                statusText = "安装被中止（ABORTED）";
-                break;
-            case PackageInstaller.STATUS_FAILURE_INVALID:
-                statusText = "APK 无效（INVALID）";
-                break;
-            case PackageInstaller.STATUS_FAILURE_CONFLICT:
-                statusText = "与已装版本冲突（CONFLICT）";
-                break;
-            case PackageInstaller.STATUS_FAILURE_STORAGE:
-                statusText = "存储空间不足（STORAGE）";
-                break;
-            case PackageInstaller.STATUS_FAILURE_INCOMPATIBLE:
-                statusText = "系统不兼容（INCOMPATIBLE）";
-                break;
-            case PackageInstaller.STATUS_FAILURE:
-                statusText = "安装失败（FAILURE）";
-                break;
-            default:
-                statusText = "未知状态（" + status + "）";
-                break;
+        mInstalling = false;
+        cleanupTemp(); // 安装完成或失败：清理复制到临时目录的 APK
+        if (status == PackageInstaller.STATUS_SUCCESS) {
+            mInstallDone = true;
+            mTrace.clear();
+            setStatus("✓ 安装成功" + (TextUtils.isEmpty(label) ? "" : "：" + label), Ui.GREEN, Ui.GREEN_SOFT);
+            mBtnCancel.setText("关闭");
+            refreshInstalledAfterSuccess();
+            toast("安装成功" + (TextUtils.isEmpty(label) ? "" : "：" + label));
+            updateButtons();
+            return;
         }
-        String who = TextUtils.isEmpty(label) ? "" : "【" + label + "】";
-        String full = who + statusText + (TextUtils.isEmpty(message) ? "" : "：" + message);
-        log(full);
-        Toast.makeText(this, full, Toast.LENGTH_LONG).show();
+        trace("安装结果：status=" + status + (TextUtils.isEmpty(message) ? "" : "，message=" + message));
+        setStatus("✗ 安装失败", Ui.RED, Ui.RED_SOFT);
+        String head = statusHeadline(status);
+        showError("安装异常", "安装失败：" + head, buildErrorTail(status, message));
+        toast("安装失败：" + head);
+        updateButtons();
     }
 
-    // ---------------- 工具 ----------------
+    private void refreshInstalledAfterSuccess() {
+        ApkInfo i = mCurrentInfo;
+        if (i == null) return;
+        try {
+            PackageInfo cur = getPackageManager().getPackageInfo(i.packageName, 0);
+            i.hasInstalled = true;
+            i.installedVersionName = cur.versionName == null ? "?" : cur.versionName;
+            i.installedVersionCode = cur.versionCode;
+            mValInstalled.setText("v" + i.installedVersionName + "（" + i.installedVersionCode + "） · 已安装");
+            mInstalledRow.setVisibility(View.VISIBLE);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static String statusHeadline(int status) {
+        switch (status) {
+            case PackageInstaller.STATUS_FAILURE_BLOCKED: return "安装被阻止（BLOCKED）";
+            case PackageInstaller.STATUS_FAILURE_ABORTED: return "安装被中止（ABORTED）";
+            case PackageInstaller.STATUS_FAILURE_INVALID: return "APK 无效（INVALID）";
+            case PackageInstaller.STATUS_FAILURE_CONFLICT: return "签名或版本冲突（CONFLICT）";
+            case PackageInstaller.STATUS_FAILURE_STORAGE: return "存储空间不足（STORAGE）";
+            case PackageInstaller.STATUS_FAILURE_INCOMPATIBLE: return "与系统不兼容（INCOMPATIBLE）";
+            case PackageInstaller.STATUS_FAILURE: return "安装失败（FAILURE）";
+            default: return "安装失败（status=" + status + "）";
+        }
+    }
+
+    private static String hintFor(int status) {
+        switch (status) {
+            case PackageInstaller.STATUS_FAILURE_BLOCKED:
+                return "ROM 在 PackageManagerService 内部拒绝了安装（拦截点高于本工具），可抓 logcat 查看 PackageManager / InstallPackage 相关日志。";
+            case PackageInstaller.STATUS_FAILURE_CONFLICT:
+                return "签名不一致或版本降级，请先卸载旧版本后重试。";
+            case PackageInstaller.STATUS_FAILURE_INVALID:
+                return "APK 被截断或已损坏，请重新传输文件。";
+            case PackageInstaller.STATUS_FAILURE_STORAGE:
+                return "存储空间不足，清理空间后再试。";
+            case PackageInstaller.STATUS_FAILURE_INCOMPATIBLE:
+                return "系统版本或 CPU 架构与本机不兼容。";
+            case PackageInstaller.STATUS_FAILURE_ABORTED:
+                return "安装被中止（可能被其他应用或系统打断）。";
+            default:
+                return "请查看上面的系统消息与执行记录。";
+        }
+    }
+
+    private String buildErrorTail(int status, String message) {
+        StringBuilder sb = new StringBuilder();
+        ApkInfo i = mCurrentInfo;
+        if (i != null) {
+            sb.append("应用：").append(i.label).append("  v").append(i.versionName)
+                    .append("（").append(i.versionCode).append("）\n");
+            sb.append("包名：").append(i.packageName).append("\n");
+        }
+        if (status >= 0) {
+            sb.append("状态码：").append(status).append("\n");
+            sb.append("系统消息：").append(TextUtils.isEmpty(message) ? "（无）" : message).append("\n");
+            sb.append("提示：").append(hintFor(status)).append("\n");
+        }
+        sb.append("\n执行记录（").append(timestamp()).append("）\n");
+        synchronized (mTrace) {
+            if (mTrace.isEmpty()) sb.append("· （无）\n");
+            for (String line : mTrace) sb.append("· ").append(line).append("\n");
+        }
+        return sb.toString();
+    }
+
+    // =====================================================================
+    // 错误日志（只在异常时弹窗展示）
+    // =====================================================================
+
+    private void showError(String title, final String headline, final String body) {
+        if (isFinishing() || isDestroyed()) return;
+        final String full = headline + "\n\n" + body;
+        TextView tv = Ui.tv(this, full, 12, Ui.TEXT, false);
+        tv.setTextIsSelectable(true);
+        tv.setLineSpacing(Ui.dp(this, 3), 1f);
+        int pad = Ui.dp(this, 18);
+        ScrollView sc = new ScrollView(this);
+        sc.setPadding(pad, Ui.dp(this, 6), pad, 0);
+        sc.addView(tv);
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setView(sc)
+                .setPositiveButton("复制错误日志", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        copyText(full);
+                    }
+                })
+                .setNegativeButton("关闭", null)
+                .show();
+    }
+
+    private void copyText(String text) {
+        try {
+            ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(ClipData.newPlainText("PrivInstaller error", text));
+                toast("错误日志已复制");
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    // =====================================================================
+    // 临时副本管理
+    // =====================================================================
+
+    private void adoptTemp(File f) {
+        mTempFile = f;
+        sTempFile = f;
+    }
+
+    /** 只删除应用自己复制到 cacheDir 的临时 APK，绝不删用户原文件。 */
+    private void cleanupTemp() {
+        File f = mTempFile != null ? mTempFile : sTempFile;
+        mTempFile = null;
+        sTempFile = null;
+        deleteQuietly(f);
+    }
+
+    static void cleanupTempStatic() {
+        File f = sTempFile;
+        sTempFile = null;
+        deleteQuietly(f);
+    }
+
+    /** 启动时清理上次异常退出（进程被杀等）残留的临时副本。 */
+    private void cleanupStaleTemps() {
+        File[] files = null;
+        try {
+            files = getCacheDir().listFiles();
+        } catch (Throwable ignored) {
+        }
+        if (files == null) return;
+        for (File f : files) {
+            if (f == null || !f.isFile()) continue;
+            String n = f.getName();
+            if (n.startsWith("inst_") && n.endsWith(".apk")) deleteQuietly(f);
+        }
+    }
+
+    private static void deleteQuietly(File f) {
+        if (f == null) return;
+        try {
+            if (f.exists()) f.delete();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    // =====================================================================
+    // 状态与通用工具
+    // =====================================================================
+
+    private boolean isPrivileged() {
+        try {
+            return checkSelfPermission(PERM_INSTALL) == PackageManager.PERMISSION_GRANTED;
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
+    private boolean hasStorage() {
+        try {
+            return checkSelfPermission(PERM_STORAGE) == PackageManager.PERMISSION_GRANTED;
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
+    private void refreshPrivilege() {
+        if (mBanner == null) return;
+        if (isPrivileged()) {
+            mBanner.setText("● 特权已生效 · 已获得 INSTALL_PACKAGES");
+            mBanner.setTextColor(Ui.GREEN);
+            mBanner.setBackground(Ui.solid(Ui.GREEN_SOFT, 12, this));
+        } else {
+            mBanner.setText("● 特权未生效 · 请刷入 Magisk 模块并重启设备");
+            mBanner.setTextColor(Ui.RED);
+            mBanner.setBackground(Ui.solid(Ui.RED_SOFT, 12, this));
+        }
+    }
+
+    private void updateButtons() {
+        boolean busy = mInstalling || mLoading;
+        Ui.setEnabled(mBtnScan, !busy);
+        Ui.setEnabled(mBtnPick, !busy);
+        boolean fileOk = mCurrentApk != null && mCurrentApk.isFile();
+        if (mBtnInstall != null) {
+            mBtnInstall.setText(mInstalling ? "安装中…" : (mInstallDone ? "已安装" : "安装"));
+            Ui.setEnabled(mBtnInstall, fileOk && !busy && !mInstallDone);
+        }
+        Ui.setEnabled(mBtnCancel, mCurrentApk != null && !mInstalling);
+    }
+
+    private void setStatus(String text, int color, int bgColor) {
+        if (mStatus == null) return;
+        mStatus.setText(text);
+        mStatus.setTextColor(color);
+        mStatus.setBackground(Ui.solid(bgColor, 10, this));
+        mStatus.setVisibility(View.VISIBLE);
+    }
+
+    private void trace(String line) {
+        if (line == null) return;
+        synchronized (mTrace) {
+            mTrace.add(line);
+            if (mTrace.size() > 80) mTrace.remove(0);
+        }
+    }
+
+    private static String timestamp() {
+        try {
+            return new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new Date());
+        } catch (Throwable e) {
+            return "";
+        }
+    }
 
     private static String describe(Throwable e) {
+        if (e == null) return "未知错误";
         String msg = e.getMessage();
-        return e.getClass().getSimpleName() + (msg == null ? "" : ": " + msg);
+        return e.getClass().getSimpleName() + (TextUtils.isEmpty(msg) ? "" : "：" + msg);
     }
 
-    private static void closeQuietly(java.io.Closeable c) {
-        if (c != null) {
+    private void toast(String text) {
+        try {
+            Toast.makeText(this, text, Toast.LENGTH_SHORT).show();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    // =====================================================================
+    // APK 信息解析
+    // =====================================================================
+
+    static final class ApkInfo {
+        String path;
+        long size;
+        String packageName;
+        String label;
+        String versionName;
+        int versionCode;
+        int minSdk;
+        int targetSdk;
+        Drawable icon;
+        List<String> abis = new ArrayList<String>();
+        boolean hasInstalled;
+        String installedVersionName;
+        int installedVersionCode;
+
+        static ApkInfo parse(Context ctx, File apk) {
+            if (ctx == null || apk == null || !apk.isFile() || apk.length() <= 0) return null;
+            PackageManager pm = ctx.getPackageManager();
+            PackageInfo pi;
             try {
-                c.close();
+                pi = pm.getPackageArchiveInfo(apk.getAbsolutePath(), 0);
+            } catch (Throwable e) {
+                return null;
+            }
+            if (pi == null || TextUtils.isEmpty(pi.packageName)) return null;
+
+            ApkInfo info = new ApkInfo();
+            info.path = apk.getAbsolutePath();
+            info.size = apk.length();
+            info.packageName = pi.packageName;
+            info.versionName = pi.versionName == null ? "?" : pi.versionName;
+            info.versionCode = pi.versionCode;
+            info.label = pi.packageName;
+
+            ApplicationInfo ai = pi.applicationInfo;
+            if (ai != null) {
+                ai.sourceDir = apk.getAbsolutePath();
+                ai.publicSourceDir = apk.getAbsolutePath();
+                try {
+                    CharSequence l = ai.loadLabel(pm);
+                    if (l != null && l.length() > 0) info.label = l.toString();
+                } catch (Throwable ignored) {
+                }
+                try {
+                    info.icon = ai.loadIcon(pm);
+                } catch (Throwable ignored) {
+                }
+                info.minSdk = ai.minSdkVersion;
+                info.targetSdk = ai.targetSdkVersion;
+            }
+            info.abis = readAbis(apk);
+            try {
+                PackageInfo cur = pm.getPackageInfo(info.packageName, 0);
+                info.hasInstalled = true;
+                info.installedVersionName = cur.versionName == null ? "?" : cur.versionName;
+                info.installedVersionCode = cur.versionCode;
             } catch (Throwable ignored) {
             }
+            return info;
         }
-    }
 
-    private void log(String line) {
-        String ts = mTimeFmt.format(new Date());
-        mTvLog.append("[" + ts + "] " + line + "\n");
-        CharSequence t = mTvLog.getText();
-        if (t.length() > 4000) {
-            mTvLog.setText(t.subSequence(t.length() - 4000, t.length()));
+        private static List<String> readAbis(File apk) {
+            LinkedHashSet<String> set = new LinkedHashSet<String>();
+            ZipFile zf = null;
+            try {
+                zf = new ZipFile(apk);
+                Enumeration<? extends ZipEntry> en = zf.entries();
+                while (en.hasMoreElements()) {
+                    ZipEntry e = en.nextElement();
+                    if (e == null) continue;
+                    String n = e.getName();
+                    if (n == null || !n.startsWith("lib/")) continue;
+                    int slash = n.indexOf('/', 4);
+                    if (slash > 4) set.add(n.substring(4, slash));
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                if (zf != null) {
+                    try {
+                        zf.close();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+            List<String> list = new ArrayList<String>(set);
+            Collections.sort(list);
+            return list;
         }
-    }
-
-    private static String formatSize(long bytes) {
-        if (bytes < 1024) return bytes + " B";
-        if (bytes < 1024 * 1024) return String.format(Locale.US, "%.1f KB", bytes / 1024f);
-        return String.format(Locale.US, "%.1f MB", bytes / 1024f / 1024f);
     }
 }

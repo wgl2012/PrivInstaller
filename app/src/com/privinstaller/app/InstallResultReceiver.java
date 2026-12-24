@@ -25,7 +25,8 @@ public class InstallResultReceiver extends BroadcastReceiver {
         if (MainActivity.sAlive != null && MainActivity.sAlive.get() != null) {
             MainActivity.deliverResult(status, message, label);
         } else {
-            // Activity 已不在前台时至少给一个提示
+            // Activity 已不在前台：清理临时副本并至少给一个提示
+            MainActivity.cleanupTempStatic();
             String text = (status == PackageInstaller.STATUS_SUCCESS ? "安装成功" : "安装失败")
                     + (message == null ? "" : "：" + message);
             Toast.makeText(context.getApplicationContext(), text, Toast.LENGTH_LONG).show();

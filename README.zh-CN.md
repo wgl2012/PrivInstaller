@@ -1,9 +1,13 @@
 # PrivInstaller 特权安装器
 
-一个面向已 Root 安卓设备的静默 APK 安装器，以 Magisk 模块形式分发。
+一个面向已 Root 安卓设备的特权 APK 安装器，以 Magisk 模块形式分发。
 模块把一个小应用放进 `/system/priv-app`，通过 `privapp-permissions` 授予它
 `INSTALL_PACKAGES`，让它可以经 Binder 直接提交 `PackageInstaller` 会话安装应用——
-不经过 `pm`、不经过 `adb`、不经过 shell，也不弹安装确认框。
+不经过 `pm`、不经过 `adb`、不经过 shell。
+
+选中 APK 后应用不会立刻安装，而是先解析并展示图标、应用名称、包名、版本、目标/最低系统、
+硬件架构；只有你点「安装」才会真正安装，点「取消」则放弃。界面不常驻日志，仅在出错时弹出
+错误日志（可一键复制）；复制到缓存目录的临时 APK 在安装完成、失败或取消后自动删除。
 
 开发和验证基于 **Android 8.1（API 27）** 与 **Magisk v25.2（25200）**。
 
@@ -32,9 +36,14 @@ PrivInstaller 不做“改 `pm` 命令”这件事，而是换一条路：把自
 2. `system/etc/permissions/privapp-permissions-privinstaller.xml` 为
    `com.privinstaller.app` 白名单 `android.permission.INSTALL_PACKAGES`。该权限是
    `signature|privileged` 级别，priv-app + 显式白名单即可获得，不需要平台签名；
-3. 应用把选中的 APK 写入 `PackageInstaller` 会话（`MODE_FULL_INSTALL`）并 `commit()`，
-   由系统完成静默安装；
-4. 安装结果通过 `PendingIntent` 广播回到界面，显示在日志区。
+3. 用户选择 APK（扫描 / 选择文件 / 打开方式 / 分享）后，应用只解析并展示详情卡
+   （图标、应用名、包名、版本、目标系统、最低系统、硬件架构、已装版本），此时不安装；
+4. 用户点「安装」后，应用在后台线程把 APK 写入 `PackageInstaller` 会话
+   （`MODE_FULL_INSTALL`）并 `commit()`，由系统完成静默安装；点「取消」则关闭详情卡；
+5. 安装结果通过 `PendingIntent` 广播回到界面：成功显示绿色状态条与提示；失败弹出
+   错误日志对话框（状态码、系统消息、排查提示、本次执行步骤）；
+6. 复制到应用缓存目录的临时 APK 在安装成功、失败、取消、APK 无效或过期加载后都会
+   删除，上次进程被杀残留的副本在下次启动时清理；用户自己的原文件不会被删除。
 
 ## 环境要求
 
@@ -69,20 +78,25 @@ su -c 'pm path com.privinstaller.app'                                      # /sy
 su -c 'ls -lZ /system/etc/permissions/privapp-permissions-privinstaller.xml'
 ```
 
-应用顶部显示绿色「特权状态：已生效」即为正常。红色表示模块没挂载或没重启，此时安装按钮被禁用。
+应用顶部状态条显示绿色「● 特权已生效」即为正常。红色表示模块没挂载或没重启，此时仍可扫描和预览
+APK，但点「安装」会弹出错误弹窗提示缺少 `INSTALL_PACKAGES`。
 
 ## 使用
 
-- **扫描APK**：列出 `/sdcard/Download`、`/sdcard/apk`、
+- **扫描本机 APK**：列出 `/sdcard/Download`、`/sdcard/apk`、
   `/sdcard/Android/data/com.privinstaller.app/files`、`/sdcard` 下的 `.apk`，
-  点一项即装。其中 `Android/data/<包名>/files` 这个投放目录完全不需要存储权限，
-  在权限受限的 ROM 上最可靠。
-- **选文件**：弹出本机所有可用选择器（系统 DocumentsUI，以及任何注册了
+  以可点击行展示。点一项打开详情卡，再点「安装」才会安装，点「取消」关闭。
+  其中 `Android/data/<包名>/files` 这个投放目录完全不需要存储权限，在权限受限的 ROM 上最可靠。
+- **选择文件**：弹出本机所有可用选择器（系统 DocumentsUI，以及任何注册了
   `ACTION_OPEN_DOCUMENT` / `ACTION_GET_CONTENT` 的第三方文件管理器）。返回的 URI 会依次
   尝试 `openInputStream`、`openFileDescriptor`、MediaStore 真实路径、URI 里的
-  `path`/`file` 参数、`document/primary:` 解码。
-- **打开方式**：应用注册了 `application/vnd.android.package-archive` 的 `VIEW`/`SEND`，
-  在任意文件管理器里「打开方式 → 特权安装器」也可安装。
+  `path`/`file` 参数、`document/primary:` 与 `raw:` 解码；需要复制的会先拷到应用缓存，
+  结束后统一清理。
+- **打开方式 / 分享**：应用注册了 `application/vnd.android.package-archive` 的
+  `VIEW`/`SEND`，在任意文件管理器里「打开方式 → 特权安装器」也可以，但同样只展示详情，
+  点「安装」后才安装。
+- **详情卡**：展示 APK 图标、应用名称、版本与大小、包名、目标系统、最低系统、
+  硬件架构（与本机不兼容或最低系统高于本机时标红）以及当前已装版本（若已安装）。
 
 只支持单个 `.apk`，不支持 `.apks` / `.xapk` 拆分包。
 
@@ -114,7 +128,7 @@ GitHub Actions 上的发布构建使用仓库里固定的签名密钥（`KEYSTOR
 
 | 现象 | 排查方向 |
 | --- | --- |
-| 顶部红色未生效 | 模块没挂载（`ls /data/adb/modules/privinstaller`）、没重启，或白名单 XML 没落地（`logcat -d \| grep -i privapp` 出现 `not in privapp-permissions whitelist`） |
+| 顶部状态条红色未生效 | 模块没挂载（`ls /data/adb/modules/privinstaller`）、没重启，或白名单 XML 没落地（`logcat -d \| grep -i privapp` 出现 `not in privapp-permissions whitelist`） |
 | `STATUS_FAILURE_BLOCKED` | 厂商在 `PackageManagerService` 内部拒绝安装，拦截点在本工具之上。`logcat -d \| grep -iE 'PackageManager\|InstallPackage'` 通常会指出拦截包名 |
 | `STATUS_FAILURE_CONFLICT` | 签名不一致或降级安装。先卸载旧版本 |
 | `STATUS_FAILURE_INVALID` | APK 被截断或重打包损坏，重新传输一遍 |
@@ -124,12 +138,12 @@ GitHub Actions 上的发布构建使用仓库里固定的签名密钥（`KEYSTOR
 
 ## 安全说明
 
-本模块把一个 `INSTALL_PACKAGES` 权限授予内置应用，这是很大的能力：任何能启动那个界面的
-人都可以免确认地装 APK。请只在自己控制的设备上使用，不要把自己签名后的构建分发出去，
-并把这把签名密钥当作真正的访问控制来对待。
+本模块把一个 `INSTALL_PACKAGES` 权限授予内置应用，这是很大的能力：应用内虽然要求手动点
+「安装」确认、不会自动安装，但仍会绕过系统安装确认框，任何能在设备上操作该界面的人都能装 APK。
+请只在自己控制的设备上使用，不要把自己签名后的构建分发出去，并把这把签名密钥当作真正的访问控制来对待。
 
 应用本身刻意做得狭窄：无网络权限、不执行 shell、不调 `su`、没有后台服务、不注入其他进程，
-只写自己的缓存目录和 `PackageInstaller` 会话。
+只写自己的缓存目录（临时副本，安装/失败/取消后即删）和 `PackageInstaller` 会话。
 
 ## 不支持
 

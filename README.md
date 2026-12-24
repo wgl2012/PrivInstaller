@@ -1,9 +1,16 @@
 # PrivInstaller
 
-A silent APK installer for rooted Android devices, delivered as a Magisk module.
+A privileged APK installer for rooted Android devices, delivered as a Magisk module.
 It installs a small app into `/system/priv-app` and grants it `INSTALL_PACKAGES`
 through `privapp-permissions`, so the app can commit `PackageInstaller` sessions
-directly through Binder — no `pm`, no `adb`, no shell, no per-install prompts.
+directly through Binder — no `pm`, no `adb`, no shell.
+
+Before anything is installed, the app parses the chosen APK and shows its icon, app
+name, package name, version, target/min SDK and native ABIs; installation starts only
+after you tap **安装** (Install), and **取消** (Cancel) discards the selection. There is
+no permanent log pane — an error log dialog (with a copy button) appears only when
+something goes wrong, and temporary copies in the app cache are deleted after every
+install, failure or cancel.
 
 Built and tested against **Android 8.1 (API 27)** and **Magisk v25.2 (25200)**.
 
@@ -34,9 +41,19 @@ becomes a **privileged system app** and calls the installer API directly.
    `android.permission.INSTALL_PACKAGES` for `com.privinstaller.app`. The permission
    is `signature|privileged`, so a priv-app plus an explicit whitelist entry is enough —
    no platform signature required.
-3. The app copies the selected APK into a `PackageInstaller` session
-   (`MODE_FULL_INSTALL`), calls `commit()`, and the system installs it silently.
-4. The result comes back through a `PendingIntent` broadcast and is shown in the log pane.
+3. When the user picks an APK (scan, file picker, "Open with" or "Share"), the app
+   parses it and shows a detail card (icon, name, package, version, target/min SDK,
+   native ABIs, installed version) with **Install** / **Cancel** buttons. Nothing is
+   installed at this point.
+4. After the user taps **Install**, the APK is copied into a `PackageInstaller` session
+   (`MODE_FULL_INSTALL`) on a background thread, `commit()` is called, and the system
+   installs it silently without a system confirmation dialog.
+5. The result comes back through a `PendingIntent` broadcast. Success shows a green
+   status banner and a toast; failure opens an error-log dialog with the status code,
+   system message, hints and the steps recorded for that attempt.
+6. A temporary copy in the app cache is deleted after success, failure, cancel, an
+   invalid APK or a stale load; leftovers from a killed process are removed at next
+   launch. The user's own file is never deleted.
 
 ## Requirements
 
@@ -71,22 +88,31 @@ su -c 'pm path com.privinstaller.app'                                      # /sy
 su -c 'ls -lZ /system/etc/permissions/privapp-permissions-privinstaller.xml'
 ```
 
-The app header turns green (`privileged: active`) when the permission is granted.
-A red header means the module is not mounted or the device was not rebooted; the
-install buttons are disabled in that state.
+The top status banner turns green (`● 特权已生效`) when the permission is granted.
+A red banner means the module is not mounted or the device was not rebooted; scanning
+and previewing still work in that state, but tapping Install shows an error dialog
+explaining that `INSTALL_PACKAGES` is missing.
 
 ## Usage
 
-- **Scan** — lists `.apk` files under `/sdcard/Download`, `/sdcard/apk`,
-  `/sdcard/Android/data/com.privinstaller.app/files` and `/sdcard`. Tap one to install.
+- **Scan ("扫描本机 APK")** — lists `.apk` files under `/sdcard/Download`, `/sdcard/apk`,
+  `/sdcard/Android/data/com.privinstaller.app/files` and `/sdcard` as tappable rows.
+  Tap one to open its detail card; then tap **安装** to install or **取消** to close.
   The `Android/data/<package>/files` drop folder needs no permission at all, which makes
   it the most reliable target on locked-down ROMs.
-- **Pick file** — shows every picker installed on the device (system DocumentsUI and any
-  third-party file manager that handles `ACTION_OPEN_DOCUMENT` / `ACTION_GET_CONTENT`).
-  Returned URIs are resolved through `openInputStream`, `openFileDescriptor`, MediaStore
-  path lookup, `path`/`file` query parameters, and `document/primary:` decoding.
-- **Open with** — the app also registers `application/vnd.android.package-archive` for
-  `VIEW` and `SEND`, so "Open with → PrivInstaller" works from any file manager.
+- **Pick file ("选择文件")** — shows every picker installed on the device (system
+  DocumentsUI and any third-party file manager that handles `ACTION_OPEN_DOCUMENT` /
+  `ACTION_GET_CONTENT`). Returned URIs are resolved through `openInputStream`,
+  `openFileDescriptor`, MediaStore path lookup, `path`/`file` query parameters, and
+  `document/primary:` / `raw:` decoding. URIs that need copying are copied into the app
+  cache and cleaned up afterwards.
+- **Open with / Share** — the app also registers `application/vnd.android.package-archive`
+  for `VIEW` and `SEND`, so "Open with → 特权安装器" works from any file manager. The
+  APK is only parsed and previewed; it is not installed until you tap **安装**.
+- **Detail card** — shows the APK icon, app name, version, size, package name, target
+  SDK, min SDK, native ABIs (highlighted red when incompatible with the device or when
+  min SDK is above the current Android version) and the currently installed version if
+  the package already exists.
 
 Single `.apk` files only. Split/`.apks`/`.xapk` bundles are not supported.
 
@@ -119,7 +145,7 @@ This project does not use Gradle; the build is a ~120-line shell script that dri
 
 | Symptom | What to check |
 | --- | --- |
-| Header is red | Module not mounted (`ls /data/adb/modules/privinstaller`), or not rebooted, or the whitelist XML did not land (`logcat -d \| grep -i privapp` shows `not in privapp-permissions whitelist`) |
+| Status banner is red | Module not mounted (`ls /data/adb/modules/privinstaller`), or not rebooted, or the whitelist XML did not land (`logcat -d \| grep -i privapp` shows `not in privapp-permissions whitelist`) |
 | `STATUS_FAILURE_BLOCKED` | The vendor rejects the install inside `PackageManagerService`, i.e. the gate is above this tool. `logcat -d \| grep -iE 'PackageManager\|InstallPackage'` usually names the blocking package |
 | `STATUS_FAILURE_CONFLICT` | Different signing key or a downgrade against the installed copy. Uninstall the old version first |
 | `STATUS_FAILURE_INVALID` | Truncated or repacked APK. Re-push the file |
@@ -130,13 +156,16 @@ This project does not use Gradle; the build is a ~120-line shell script that dri
 ## Security notes
 
 This module grants `INSTALL_PACKAGES` to one bundled app. That is a broad capability:
-anyone who can start that activity can install an APK without confirmation. Keep the
-module on devices you control, do not redistribute a signed build with your key, and
-treat the signing key as the real access control.
+the app itself asks for an in-app confirmation (Install / Cancel) and never installs
+without a tap, but it still bypasses the system confirmation dialog, so anyone who can
+tap through the UI on the device can install an APK. Keep the module on devices you
+control, do not redistribute a signed build with your key, and treat the signing key as
+the real access control.
 
 The app is intentionally narrow: no network access, no shell execution, no `su` calls,
 no background services, no hooks into other processes. It writes only into its own
-cache directory and into a `PackageInstaller` session.
+cache directory (temporary copies, deleted after each install/failure/cancel) and into
+a `PackageInstaller` session.
 
 ## Not supported
 

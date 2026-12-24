@@ -1,6 +1,6 @@
 id=privinstaller
 name=PrivInstaller
-version=1.2
-versionCode=3
+version=1.3
+versionCode=4
 author=EnderStudio
-description=Silent APK installer: mounts a privileged app into /system/priv-app and whitelists INSTALL_PACKAGES, so the device can install APKs on its own without pm, adb or shell. Reboot to apply. Remove the module and reboot to roll back.
+description=Privileged APK installer: mounts a priv-app into /system/priv-app and whitelists INSTALL_PACKAGES, so the device can install APKs on its own without pm, adb or shell. Shows APK info (icon, package, version, target/min SDK, ABIs) and asks you to tap Install or Cancel; installs through PackageInstaller sessions after you confirm. Logs appear only on errors; temp copies are cleaned up automatically. Reboot to apply; remove the module and reboot to roll back.
